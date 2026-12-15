@@ -1,0 +1,245 @@
+name: Build RedMagic 7 (NX709J) Kernel
+
+permissions:
+  contents: write
+  actions: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      os_patch_level:
+        description: "AOSP android12-5.10 patch level (lts, 2026-10, 2024-01, 2023-05, 2022-05, 2022-01, ...; empty = config.env default)"
+        required: false
+        type: string
+        default: ""
+      localversion_brand:
+        description: "Optional localversion suffix (leave empty for clean stock GKI uname -r)"
+        required: false
+        type: string
+        default: ""
+      enable_susfs:
+        description: "Compile full SUSFS v2.4.x support"
+        required: false
+        type: boolean
+        default: true
+      enable_nomount:
+        description: "Compile NoMount built-in (CONFIG_NOMOUNT=y)"
+        required: false
+        type: boolean
+        default: true
+      enable_bbg:
+        description: "Compile Baseband Guard LSM (CONFIG_BBG=y)"
+        required: false
+        type: boolean
+        default: true
+      enable_networking:
+        description: "Enable BBR default congestion control, WireGuard, FQ/CAKE, IPSet"
+        required: false
+        type: boolean
+        default: true
+      stock_boot_img_url:
+        description: "Optional direct URL to stock NX709J boot.img to also output a repacked boot.img"
+        required: false
+        type: string
+        default: ""
+      publish_release:
+        description: "Publish resulting AnyKernel3 zip to GitHub Releases"
+        required: false
+        type: boolean
+        default: true
+  schedule:
+    # Optional weekly LTS rebuild (Monday 04:00 UTC).
+    # Disabled on forks unless Actions repository variable ENABLE_SCHEDULED_BUILDS=true is set.
+    - cron: "0 4 * * 1"
+
+concurrency:
+  group: nx709j-kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-nx709j:
+    name: "RedMagic 7 (NX709J) android12-5.10 KSUN + SUSFS + NoMount"
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && vars.ENABLE_SCHEDULED_BUILDS == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      OUT_DIR: /home/runner/out
+      INPUT_OS_PATCH_LEVEL: ${{ inputs.os_patch_level }}
+      INPUT_LOCALVERSION_BRAND: ${{ inputs.localversion_brand }}
+      INPUT_ENABLE_SUSFS: ${{ github.event_name == 'schedule' && 'true' || inputs.enable_susfs }}
+      INPUT_ENABLE_NOMOUNT: ${{ github.event_name == 'schedule' && 'true' || inputs.enable_nomount }}
+      INPUT_ENABLE_BBG: ${{ github.event_name == 'schedule' && 'true' || inputs.enable_bbg }}
+      INPUT_ENABLE_NETWORKING: ${{ github.event_name == 'schedule' && 'true' || inputs.enable_networking }}
+      INPUT_STOCK_BOOT_IMG_URL: ${{ inputs.stock_boot_img_url }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Free Runner Disk Space
+        uses: endersonmenezes/free-disk-space@v4
+        with:
+          remove_android: true
+          remove_dotnet: true
+          remove_haskell: true
+          remove_tool_cache: true
+          remove_swap: true
+          remove_packages: "azure-cli google-cloud-cli microsoft-edge-stable google-chrome-stable firefox"
+          remove_packages_one_command: true
+          remove_folders: "/usr/share/swift /usr/share/miniconda /usr/share/az* /usr/local/lib/node_modules /usr/local/share/chromium /usr/local/share/powershell /usr/local/julia /usr/local/aws-cli /usr/local/aws-sam-cli /usr/share/gradle"
+          testing: false
+
+      - name: Configure 16 GB Swap for Thin LTO
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo fallocate -l 16G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+          df -h /
+
+      - name: Install Host Build Dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev cpio zip unzip jq perl curl git xz-utils zstd
+
+      - name: Sync Official AOSP GKI android12-5.10 Source
+        shell: bash
+        run: |
+          chmod +x scripts/*.sh scripts/*.py
+          ./scripts/setup_sources.sh
+
+      - name: Integrate KernelSU-Next, SUSFS v2.4.x, NoMount & Hardening
+        shell: bash
+        run: |
+          ./scripts/apply_patches.sh
+
+      - name: Compile Kernel (AOSP Clang + Thin LTO)
+        shell: bash
+        working-directory: ${{ github.workspace }}/kernel
+        run: |
+          set -euo pipefail
+          source "${{ github.workspace }}/config.env"
+          source "${{ github.workspace }}/build-meta.env"
+
+          cp -f "${{ github.workspace }}/configs/legacy-fragment.config" legacy-fragment.config
+          export BUILD_CONFIG_FRAGMENTS="legacy-fragment.config"
+          export SOURCE_DATE_EPOCH
+          export KBUILD_BUILD_TIMESTAMP
+          export KBUILD_BUILD_USER
+          export KBUILD_BUILD_HOST
+
+          BUILD_GKI_ARTIFACTS="" \
+          BUILD_GKI_CERTIFICATION_TOOLS=0 \
+          BUILD_SYSTEM_DLKM=0 \
+          SKIP_VENDOR_BOOT=1 \
+          SKIP_EXT_MODULES=1 \
+          SKIP_CP_KERNEL_HDR=1 \
+          OUT_DIR="${OUT_DIR}" \
+          LTO="${LTO_MODE}" \
+          BUILD_CONFIG="${BUILD_CONFIG}" \
+          build/build.sh -j"$(nproc)"
+
+      - name: Verify Mandatory Kconfig Symbols & Image Probes
+        shell: bash
+        run: |
+          set -euo pipefail
+          CFG="${OUT_DIR}/common/.config"
+          IMG="${OUT_DIR}/dist/Image"
+          [ -s "${CFG}" ] || { echo "ERROR: final .config missing at ${CFG}" >&2; exit 1; }
+          [ -s "${IMG}" ] || IMG="${OUT_DIR}/common/arch/arm64/boot/Image"
+          [ -s "${IMG}" ] || { echo "ERROR: built Image missing" >&2; exit 1; }
+
+          require_cfg() {
+            if ! grep -qx "$1" "${CFG}"; then
+              echo "ERROR: Expected '$1' in ${CFG}" >&2
+              grep -E "^#? ?${1%%=*}" "${CFG}" >&2 || true
+              exit 1
+            fi
+            echo "[+] Verified $1"
+          }
+
+          require_cfg "CONFIG_KSU=y"
+          require_cfg "CONFIG_LTO_CLANG_THIN=y"
+
+          if [ "${INPUT_ENABLE_SUSFS}" = "true" ]; then
+            for sym in \
+              CONFIG_KSU_SUSFS=y \
+              CONFIG_KSU_SUSFS_SUS_PATH=y \
+              CONFIG_KSU_SUSFS_SUS_MOUNT=y \
+              CONFIG_KSU_SUSFS_SUS_KSTAT=y \
+              CONFIG_KSU_SUSFS_SPOOF_UNAME=y \
+              CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y \
+              CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y \
+              CONFIG_KSU_SUSFS_OPEN_REDIRECT=y \
+              CONFIG_KSU_SUSFS_SUS_MAP=y; do
+              require_cfg "${sym}"
+            done
+            SUSFS_STRINGS="$(grep -ac susfs "${IMG}" || true)"
+            echo "[+] SUSFS strings in Image: ${SUSFS_STRINGS}"
+            [ "${SUSFS_STRINGS:-0}" -gt 0 ] || { echo "ERROR: SUSFS objects missing from linked Image" >&2; exit 1; }
+          fi
+
+          if [ "${INPUT_ENABLE_NOMOUNT}" = "true" ]; then
+            require_cfg "CONFIG_NOMOUNT=y"
+          fi
+
+          if [ "${INPUT_ENABLE_BBG}" = "true" ]; then
+            require_cfg "CONFIG_BBG=y"
+          fi
+
+          if [ "${INPUT_ENABLE_NETWORKING}" = "true" ]; then
+            require_cfg "CONFIG_TCP_CONG_BBR=y"
+            require_cfg "CONFIG_DEFAULT_BBR=y"
+            require_cfg "CONFIG_WIREGUARD=y"
+          fi
+
+      - name: Enforce GKI 2.0 ABI / KMI CRC Gate
+        shell: bash
+        run: |
+          source config.env
+          if [ "${ENABLE_ABI_GATE}" = "true" ]; then
+            ./scripts/check_abi.sh
+          fi
+
+      - name: Package AnyKernel3 Zip & Release Metadata
+        shell: bash
+        run: |
+          ./scripts/package_anykernel.sh
+
+      - name: Upload Workflow Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.RELEASE_ZIP_NAME }}
+          path: |
+            ${{ github.workspace }}/release/*.zip
+            ${{ github.workspace }}/release/*.img
+            ${{ github.workspace }}/release/README.md
+            ${{ github.workspace }}/release/SHA256SUMS.txt
+            ${{ github.workspace }}/release/built.config
+            ${{ github.workspace }}/release/abi-gate.txt
+          if-no-files-found: error
+          compression-level: 6
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'schedule' || inputs.publish_release == true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "${{ github.workspace }}/release"
+          ASSETS=("${RELEASE_ZIP_NAME}" "SHA256SUMS.txt" "built.config")
+          [ -f "abi-gate.txt" ] && ASSETS+=("abi-gate.txt")
+          BOOT_IMG="${RELEASE_ZIP_NAME%.zip}-boot.img"
+          [ -f "${BOOT_IMG}" ] && ASSETS+=("${BOOT_IMG}")
+
+          gh release create "${RELEASE_TAG}" \
+            "${ASSETS[@]}" \
+            --title "${RELEASE_ZIP_NAME%.zip}" \
+            --notes-file README.md
