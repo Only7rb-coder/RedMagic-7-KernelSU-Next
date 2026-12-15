@@ -303,6 +303,62 @@ def cmd_vma_pad_fallback(tree: pathlib.Path) -> None:
     print("[+] fs/proc/task_mmu.c: added VMA_PAD_START fallback")
 
 
+def cmd_statx_compat(patch_path: pathlib.Path, tree: pathlib.Path) -> None:
+    """Adapt SUSFS fs/stat.c vfs_statx() hunk when kernel >= 5.10.276 backports
+    `if (error) goto out_path;` between vfs_getattr() and stat->mnt_id.
+    """
+    stat_c = tree / "fs/stat.c"
+    if not stat_c.exists() or not patch_path.exists():
+        return
+    stat_src = stat_c.read_text(encoding="utf-8")
+    backport_pat = (
+        "\terror = vfs_getattr(&path, stat, request_mask, flags);\n"
+        "\tif (error)\n"
+        "\t\tgoto out_path;\n"
+        "\tstat->mnt_id = real_mount(path.mnt)->mnt_id;"
+    )
+    if backport_pat not in stat_src:
+        print("[=] fs/stat.c: standard vfs_statx() context (no backport adjustment needed)")
+        return
+
+    patch_src = patch_path.read_text(encoding="utf-8")
+    old_ctx = (
+        " \terror = vfs_getattr(&path, stat, request_mask, flags);\n"
+        "+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+    )
+    new_ctx = (
+        " \terror = vfs_getattr(&path, stat, request_mask, flags);\n"
+        " \tif (error)\n"
+        " \t\tgoto out_path;\n"
+        "+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+    )
+    if new_ctx in patch_src:
+        print("[=] fs/stat.c patch hunk already adapted for 5.10.276+ vfs_statx()")
+        return
+    if old_ctx not in patch_src:
+        print("[=] fs/stat.c patch hunk shape changed upstream; skipping statx-compat")
+        return
+
+    # Locate the enclosing @@ -a,b +c,d @@ header for that exact hunk and bump counts by +2
+    idx = patch_src.index(old_ctx)
+    hdr_matches = list(re.finditer(r"^@@ -(\d+),(\d+) \+(\d+),(\d+) @@(.*)$", patch_src[:idx], re.M))
+    if not hdr_matches:
+        die("statx-compat: could not locate hunk header in SUSFS patch")
+    m = hdr_matches[-1]
+    a, b, c, d, tail = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)), m.group(5)
+    new_hdr = f"@@ -{a},{b + 2} +{c},{d + 2} @@{tail}"
+
+    updated = (
+        patch_src[:m.start()]
+        + new_hdr
+        + patch_src[m.end():idx]
+        + new_ctx
+        + patch_src[idx + len(old_ctx):]
+    )
+    patch_path.write_text(updated, encoding="utf-8")
+    print("[+] adapted fs/stat.c SUSFS hunk for Linux 5.10.276+ vfs_statx() error check")
+
+
 def main() -> int:
     if len(sys.argv) < 3:
         die("missing subcommand; see module docstring")
@@ -319,6 +375,10 @@ def main() -> int:
         if len(sys.argv) != 4:
             die("usage: susfs_compat.py restore-context <patch> <tree>")
         cmd_restore_context(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]))
+    elif cmd == "statx-compat":
+        if len(sys.argv) != 4:
+            die("usage: susfs_compat.py statx-compat <patch> <tree>")
+        cmd_statx_compat(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]))
     elif cmd == "fanotify-arity":
         cmd_fanotify_arity(pathlib.Path(sys.argv[2]))
     elif cmd == "vma-pad-fallback":

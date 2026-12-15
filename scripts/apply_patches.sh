@@ -193,6 +193,7 @@ if [ "${ENABLE_SUSFS}" = "true" ]; then
   python3 "${SCRIPT_DIR}/susfs_compat.py" idmap-compat "${COMMON_DIR}"
   python3 "${SCRIPT_DIR}/susfs_compat.py" fake-sublevel "${COMMON_DIR}" "${KERNEL_SUBLEVEL}"
   python3 "${SCRIPT_DIR}/susfs_compat.py" restore-context "${COMMON_DIR}/${SUSFS_PATCH}" "${COMMON_DIR}"
+  python3 "${SCRIPT_DIR}/susfs_compat.py" statx-compat "${COMMON_DIR}/${SUSFS_PATCH}" "${COMMON_DIR}"
 
   echo "[*] Applying ${SUSFS_PATCH}..."
   patch -p1 < "${COMMON_DIR}/${SUSFS_PATCH}"
