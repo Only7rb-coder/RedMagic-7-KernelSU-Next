@@ -130,7 +130,8 @@ SUBLEVEL="$(awk -F= '/^SUBLEVEL[[:space:]]*=/{gsub(/[[:space:]]/,"",$2); print $
 KERNEL_SOURCE_COMMIT="$(git -C "${COMMON_DIR}" rev-parse HEAD)"
 COMMIT_EPOCH="$(git -C "${COMMON_DIR}" log -1 --format=%ct)"
 COMMIT_TS="$(LC_ALL=C date -u -d "@${COMMIT_EPOCH}" '+%a %b %d %H:%M:%S UTC %Y')"
-KMI_GEN="$(grep -h '^KMI_GENERATION=' "${COMMON_DIR}/build.config.common" "${COMMON_DIR}/build.config.constants" 2>/dev/null | head -n1 | cut -d= -f2 || echo 9)"
+KMI_GEN="$(awk -F= '/^KMI_GENERATION=/{gsub(/[[:space:]]/,"",$2); print $2; exit}' "${COMMON_DIR}/build.config.common" "${COMMON_DIR}/build.config.constants" 2>/dev/null || true)"
+KMI_GEN="${KMI_GEN:-9}"
 
 echo "[+] Synced Linux ${KERNEL_VERSION}.${SUBLEVEL} (${KERNEL_FAMILY}-${KMI_GEN}, commit ${KERNEL_SOURCE_COMMIT:0:12})"
 export_meta KERNEL_SUBLEVEL "${SUBLEVEL}"
