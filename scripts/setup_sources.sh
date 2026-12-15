@@ -87,7 +87,10 @@ init_repo() {
     fi
   fi
   SYNC_TAG_FLAGS="--no-tags"
-  [ -n "${tag_fallback}" ] && SYNC_TAG_FLAGS=""
+  if [ -n "${tag_fallback}" ]; then
+    SYNC_TAG_FLAGS=""
+  fi
+  return 0
 }
 
 export GIT_CONFIG_COUNT=2

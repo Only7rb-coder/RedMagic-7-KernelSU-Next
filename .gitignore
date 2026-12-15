@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+work/
+release/
+build-meta.env
+*.zip
+*.img
