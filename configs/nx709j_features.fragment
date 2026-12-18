@@ -1,9 +1,19 @@
-# Reference feature Kconfig options for RedMagic 7 (NX709J) android12-5.10.
+# Reference feature Kconfig options for RedMagic 7 / 7 Pro (NX709J / NX679J) android12-5.10.
 # scripts/apply_patches.sh appends only the enabled sections into
 # kernel/common/nx709j_defconfig.fragment and prunes undeclared symbols.
 
+# --- Section: identity ---
+# Always applied regardless of feature toggles to guarantee 100% stock uname -r.
+CONFIG_LOCALVERSION=""
+CONFIG_LOCALVERSION_AUTO=y
+
 # --- Section: ksu ---
 CONFIG_KSU=y
+# Disable Samsung-specific EL2/KDP/RKP/DEFEX hooks on Qualcomm SM8450 (Nubia NX679J/NX709J)
+# CONFIG_KSU_SAMSUNG_KDP is not set
+# CONFIG_KSU_SAMSUNG_RKP is not set
+# CONFIG_KSU_SAMSUNG_DEFEX is not set
+# CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT is not set
 
 # --- Section: susfs ---
 CONFIG_KSU_SUSFS=y
@@ -17,6 +27,11 @@ CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
 CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
 CONFIG_KSU_SUSFS_SUS_MAP=y
 CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
+
+# --- Section: susfs_disabled ---
+# Applied when ENABLE_SUSFS=false so KernelSU-Next's `default y` on KSU_SUSFS
+# cannot auto-enable SUSFS without linux/susfs.h present in the tree.
+# CONFIG_KSU_SUSFS is not set
 
 # --- Section: nomount ---
 CONFIG_NOMOUNT=y

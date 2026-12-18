@@ -30,18 +30,30 @@ for cand in "${OUT_DIR}/dist/Image" "${OUT_DIR}/common/arch/arm64/boot/Image"; d
 done
 [ -n "${IMAGE_PATH}" ] || { echo "ERROR: Built kernel Image not found under ${OUT_DIR}" >&2; exit 1; }
 
+# Extract actual embedded Linux banner from the compiled Image for release auditability
+IMAGE_BANNER="$(python3 - "${IMAGE_PATH}" <<'PY'
+import pathlib, re, sys
+data = pathlib.Path(sys.argv[1]).read_bytes()
+m = re.search(rb"Linux version [^\x00\n]{10,512}", data)
+print(m.group(0).decode("utf-8", errors="replace").strip() if m else "UNKNOWN")
+PY
+)"
+echo "[*] Packaging Image banner: ${IMAGE_BANNER}"
+
 CONFIG_PATH="${OUT_DIR}/common/.config"
 [ -s "${CONFIG_PATH}" ] && cp -f "${CONFIG_PATH}" "${RELEASE_DIR}/built.config"
 [ -s "${WORKSPACE}/build-reports/abi-gate.txt" ] && cp -f "${WORKSPACE}/build-reports/abi-gate.txt" "${RELEASE_DIR}/abi-gate.txt"
 
 # == Customize AnyKernel3 anykernel.sh for NX709J / NX679J GKI 2.0 ==
+# Uses pure GKI 2.0 split_boot + flash_boot so ONLY the kernel Image inside boot
+# is replaced; stock ramdisk, boot header, cmdline, and vendor_boot remain 100% untouched.
 cat > "${AK3_DIR}/anykernel.sh" <<'AKEOF'
 ### AnyKernel3 Ramdisk Mod Script
 ## osm0sis @ xda-developers
 ## Adapted for Nubia RedMagic 7 / 7 Pro (NX709J / NX679J) GKI 2.0 android12-5.10
 
 properties() { '
-kernel.string=RedMagic 7 (NX709J) GKI 5.10 - KSUN + SUSFS + NoMount
+kernel.string=RedMagic 7 / 7 Pro (NX679J / NX709J) GKI 5.10
 do.devicecheck=0
 do.modules=0
 do.systemless=0
@@ -75,31 +87,34 @@ case "${kver}" in
 esac
 
 ui_print " "
-ui_print "-> Target: Nubia RedMagic 7 / 7 Pro (NX709J / NX679J)"
-ui_print "-> Running GKI ${kver} -> Flashing KSUN + SUSFS + NoMount Image"
+ui_print "-> Target: Nubia RedMagic 7 / 7 Pro (NX679J / NX709J)"
+ui_print "-> Running GKI ${kver} -> Replacing boot kernel Image only (stock ramdisk preserved)"
 ui_print " "
 
 split_boot
-if [ -f "$SPLITIMG/ramdisk.cpio" ]; then
-  unpack_ramdisk
-  write_boot
-else
-  flash_boot
-fi
+flash_boot
 AKEOF
 chmod +x "${AK3_DIR}/anykernel.sh"
 
 # == Generate Release README (placed inside zip AND attached to GitHub Release) ==
-ABI_SUMMARY="$(grep -E '^Symbols (compared|drifted):' "${WORKSPACE}/build-reports/abi-gate.txt" 2>/dev/null | tr '\n' ' ' || echo 'N/A')"
+ABI_SUMMARY="$(grep -E '^Symbols (compared|missing|drifted):' "${WORKSPACE}/build-reports/abi-gate.txt" 2>/dev/null | tr '\n' ' ' || echo 'N/A')"
 
 cat > "${RELEASE_DIR}/README.md" <<EOF
-# ${DEVICE_NAME} (${DEVICE_CODENAME}) Custom GKI 2.0 Kernel
+# ${DEVICE_NAME} (${DEVICE_CODENAME} / NX679J) Custom GKI 2.0 Kernel
 
 - **Package**: \`${ZIP_NAME}\`
-- **Build Date (UTC)**: \`${BUILD_TS_ISO}\`
+- **Release Packaged (UTC)**: \`${BUILD_TS_ISO}\`
 - **Kernel Base**: \`Linux ${VER_STR} (${KERNEL_FAMILY}-${KERNEL_KMI_GEN:-9}, patch level: ${OS_PATCH_LEVEL_RESOLVED:-lts})\`
 - **AOSP Common Commit**: \`${KERNEL_SOURCE_COMMIT:-unknown}\`
+- **Reported \`uname -r\`**: \`${EXPECTED_UTS_RELEASE:-unknown}\`
+- **Reported \`uname -v\`**: \`${EXPECTED_UTS_VERSION:-unknown}\`
 - **ABI Gate**: ${ABI_SUMMARY}
+
+## Verified Stock Kernel Banner
+
+\`\`\`text
+${IMAGE_BANNER}
+\`\`\`
 
 ## Exact Component Versions
 
@@ -107,13 +122,13 @@ cat > "${RELEASE_DIR}/README.md" <<EOF
 | --- | --- | --- |
 | **KernelSU-Next** | \`pershoot/KernelSU-Next\` (\`dev-susfs\`, built-in \`CONFIG_KSU=y\`) | \`${KSU_VERSION_TAG:-dev}\` / code \`${KSU_VERSION_CODE:-unknown}\` / \`${KSU_COMMIT:-unknown}\` |
 | **KernelSU-Next Manager Base** | \`KernelSU-Next/KernelSU-Next\` (\`dev\`) | \`${KSU_BASE_COMMIT:-unknown}\` |
-| **SUSFS (susfs4ksu)** | \`simonpunk/susfs4ksu\` (\`${SUSFS_BRANCH}\`, built-in) | \`${SUSFS_VERSION:-v2.3.x}\` / \`${SUSFS_COMMIT:-unknown}\` |
+| **SUSFS (susfs4ksu)** | \`simonpunk/susfs4ksu\` (\`${SUSFS_BRANCH}\`, built-in) | \`${SUSFS_VERSION:-v2.4.x}\` / \`${SUSFS_COMMIT:-unknown}\` |
 | **NoMount** | \`maxsteeel/nomount\` (\`${NOMOUNT_REF}\`, built-in \`CONFIG_NOMOUNT=y\`) | \`${NOMOUNT_COMMIT:-disabled}\` |
 | **Baseband Guard** | \`vc-teahouse/Baseband-guard\` (\`CONFIG_BBG=y\`) | \`${BBG_COMMIT:-disabled}\` |
 | **Networking & LTO** | Thin LTO + BBR (default) + FQ/FQ_CoDel/CAKE + WireGuard | Enabled |
-| **Hardening** | \`/proc/config.gz\` stock spoof (\`${SPOOF_CONFIG_GZ_APPLIED:-false}\`), Ptrace leak fix, Unicode bypass fix | Enabled |
+| **Stock Identity & Stealth** | Clean-tree \`/proc/config.gz\` spoof (\`${SPOOF_CONFIG_GZ_APPLIED:-false}\`), \`/sys/kernel/security/lsm\` & \`/proc/kallsyms\` hiding, Ptrace leak fix, Unicode bypass fix | Verified |
 
-> **Hardware Preservation**: Built strictly against the Google GKI 2.0 \`android12-5.10\` KMI (\`KMI_GENERATION=9\`) with zero symbol CRC drift so stock Nubia \`vendor_boot\` / \`vendor_dlkm\` modules (Wi-Fi, camera, under-display fingerprint, shoulder triggers, cooling fan/thermal control) remain untouched and fully functional.
+> **Hardware Preservation**: Built strictly against the Google GKI 2.0 \`android12-5.10\` KMI (\`KMI_GENERATION=9\`) with 0 missing symbols and 0 CRC drift so stock Nubia \`vendor_boot\` / \`vendor_dlkm\` modules (Wi-Fi, camera, under-display fingerprint, shoulder triggers, cooling fan/thermal control) remain untouched and fully functional.
 
 ## Flashing Instructions
 
@@ -125,9 +140,9 @@ cat > "${RELEASE_DIR}/README.md" <<EOF
 ## Post-Flash Setup
 
 ### 1. Install the Matching SUSFS Userspace Module
-1. Download the latest release (or CI build for SUSFS v2.3.x) from [sidex15/susfs4ksu-module](https://github.com/sidex15/susfs4ksu-module/releases).
+1. Download the latest release (or CI build for SUSFS v2.4.x) from [sidex15/susfs4ksu-module](https://github.com/sidex15/susfs4ksu-module/releases).
 2. Flash it in **KernelSU-Next Manager -> Modules** and reboot.
-3. Open the module WebUI (or run \`su -c ksu_susfs show version\` and \`su -c ksu_susfs show enabled_features\`) to verify SUSFS \`${SUSFS_VERSION:-v2.3.x}\` is active.
+3. Open the module WebUI (or run \`su -c ksu_susfs show version\` and \`su -c ksu_susfs show enabled_features\`) to verify SUSFS \`${SUSFS_VERSION:-v2.4.x}\` is active.
 4. For Verified Boot Hash / bootconfig spoofing, place your key-attestation boot hash in \`/data/adb/VerifiedBootHash/VerifiedBootHash.txt\` (or configure via SUSFS WebUI) and enable \`spoof_cmdline_or_bootconfig\`.
 
 ### 2. Install and Enable the NoMount Metamodule
@@ -157,6 +172,7 @@ echo "[+] Packaged AnyKernel3 zip: ${RELEASE_DIR}/${ZIP_NAME}"
 if [ -n "${STOCK_BOOT_IMG_URL}" ]; then
   echo "[*] Repacking supplied stock boot.img from URL..."
   BOOT_WORK="$(mktemp -d)"
+  trap 'rm -rf "${BOOT_WORK}"' EXIT
   curl -fsSL --retry 3 --max-time 300 -o "${BOOT_WORK}/stock_boot.img" "${STOCK_BOOT_IMG_URL}"
 
   MAGISK_APK_URL="$(curl -fsSL https://api.github.com/repos/topjohnwu/Magisk/releases/latest \
@@ -173,12 +189,17 @@ if [ -n "${STOCK_BOOT_IMG_URL}" ]; then
     ./magiskboot repack stock_boot.img "${RELEASE_DIR}/${ZIP_NAME%.zip}-boot.img"
   )
   rm -rf "${BOOT_WORK}"
+  trap - EXIT
   echo "[+] Repacked boot image: ${RELEASE_DIR}/${ZIP_NAME%.zip}-boot.img"
 fi
 
 # == Checksums & Export ==
 cd "${RELEASE_DIR}"
-sha256sum "${ZIP_NAME}" $( [ -f "${ZIP_NAME%.zip}-boot.img" ] && echo "${ZIP_NAME%.zip}-boot.img" ) > SHA256SUMS.txt
+if [ -f "${ZIP_NAME%.zip}-boot.img" ]; then
+  sha256sum "${ZIP_NAME}" "${ZIP_NAME%.zip}-boot.img" > SHA256SUMS.txt
+else
+  sha256sum "${ZIP_NAME}" > SHA256SUMS.txt
+fi
 cat SHA256SUMS.txt
 
 if [ -n "${GITHUB_ENV:-}" ]; then

@@ -11,6 +11,14 @@ source "${REPO_ROOT}/config.env"
 # Allow workflow_dispatch overrides
 OS_PATCH_LEVEL="${INPUT_OS_PATCH_LEVEL:-${OS_PATCH_LEVEL}}"
 LOCALVERSION_BRAND="${INPUT_LOCALVERSION_BRAND-${LOCALVERSION_BRAND}}"
+STOCK_UNAME_RELEASE="${INPUT_STOCK_UNAME_RELEASE-${STOCK_UNAME_RELEASE}}"
+STOCK_BUILD_NUMBER="${INPUT_STOCK_BUILD_NUMBER:-${STOCK_BUILD_NUMBER}}"
+STOCK_BUILD_TIMESTAMP="${INPUT_STOCK_BUILD_TIMESTAMP-${STOCK_BUILD_TIMESTAMP}}"
+
+if ! [[ "${OS_PATCH_LEVEL}" =~ ^(lts|[0-9]{4}-[0-9]{2})$ ]]; then
+  echo "ERROR: Invalid OS_PATCH_LEVEL '${OS_PATCH_LEVEL}'. Expected 'lts' or 'YYYY-MM' (e.g. 2026-10, 2024-01, 2022-05)." >&2
+  exit 1
+fi
 
 retry() {
   local n=0
@@ -28,6 +36,58 @@ export_meta() {
   printf '%s=%q\n' "$key" "$val" >> "${WORKSPACE}/build-meta.env"
   if [ -n "${GITHUB_ENV:-}" ]; then
     echo "${key}=${val}" >> "${GITHUB_ENV}"
+  fi
+}
+
+resolve_stock_build_number() {
+  local spec="$1" patch_level="$2" fallback="$3"
+  if [ "${spec}" != "auto" ]; then
+    if [ -n "${spec}" ] && ! [[ "${spec}" =~ ^[0-9]+$ ]]; then
+      echo "ERROR: STOCK_BUILD_NUMBER must be 'auto', empty, or digits only (got '${spec}')" >&2
+      exit 1
+    fi
+    echo "${spec}"
+    return 0
+  fi
+
+  local resolved=""
+  resolved="$(python3 - "${patch_level}" <<'PY' 2>/dev/null || true
+import re, sys, urllib.request
+
+patch_level = sys.argv[1]
+url = "https://source.android.com/docs/core/architecture/kernel/gki-android12-5_10-release-builds"
+try:
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    html = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", errors="replace")
+except Exception:
+    sys.exit(0)
+
+rows = re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S)
+best_exact = (-1, "")
+best_latest = ("", -1, "")
+for r in rows:
+    if "boot-5.10.img" not in r or "allsyms" in r:
+        continue
+    tm = re.search(r"android12-5\.10-(\d{4}-\d{2})_r(\d+)", r)
+    bm = re.search(r"builds/submitted/(\d+)/", r)
+    if not (tm and bm):
+        continue
+    pl, rev, bid = tm.group(1), int(tm.group(2)), bm.group(1)
+    if (pl, rev) > (best_latest[0], best_latest[1]):
+        best_latest = (pl, rev, bid)
+    if pl == patch_level and rev > best_exact[0]:
+        best_exact = (rev, bid)
+
+if patch_level != "lts" and best_exact[1]:
+    print(best_exact[1])
+elif best_latest[2]:
+    print(best_latest[2])
+PY
+)"
+  if [[ "${resolved}" =~ ^[0-9]+$ ]]; then
+    echo "${resolved}"
+  else
+    echo "${fallback}"
   fi
 }
 
@@ -83,7 +143,8 @@ init_repo() {
       sed -i "/path=\"common\"/ s|revision=\"${FORMATTED_BRANCH}\"|revision=\"refs/tags/${latest_tag}\"|" "${manifest_path}"
       tag_fallback="${latest_tag}"
     else
-      echo "[!] WARNING: neither head nor tag found for ${FORMATTED_BRANCH}" >&2
+      echo "ERROR: Neither branch head nor release tag found upstream for ${FORMATTED_BRANCH}" >&2
+      return 1
     fi
   fi
   SYNC_TAG_FLAGS="--no-tags"
@@ -129,20 +190,35 @@ COMMON_DIR="${WORKSPACE}/kernel/common"
 SUBLEVEL="$(awk -F= '/^SUBLEVEL[[:space:]]*=/{gsub(/[[:space:]]/,"",$2); print $2; exit}' "${COMMON_DIR}/Makefile")"
 KERNEL_SOURCE_COMMIT="$(git -C "${COMMON_DIR}" rev-parse HEAD)"
 COMMIT_EPOCH="$(git -C "${COMMON_DIR}" log -1 --format=%ct)"
-COMMIT_TS="$(LC_ALL=C date -u -d "@${COMMIT_EPOCH}" '+%a %b %d %H:%M:%S UTC %Y')"
-KMI_GEN="$(awk -F= '/^KMI_GENERATION=/{gsub(/[[:space:]]/,"",$2); print $2; exit}' "${COMMON_DIR}/build.config.common" "${COMMON_DIR}/build.config.constants" 2>/dev/null || true)"
+# Use GNU date stock space-padded day (%e, collapsed by mkcompile_h echo) so
+# UTS_VERSION matches Google's stock AOSP GKI banner byte-for-byte.
+COMMIT_TS="$(LC_ALL=C date -u -d "@${COMMIT_EPOCH}" '+%a %b %e %H:%M:%S UTC %Y')"
+EFFECTIVE_TS="${STOCK_BUILD_TIMESTAMP:-${COMMIT_TS}}"
+EFFECTIVE_EPOCH="${COMMIT_EPOCH}"
+if [ -n "${STOCK_BUILD_TIMESTAMP}" ]; then
+  EFFECTIVE_EPOCH="$(LC_ALL=C date -u -d "${STOCK_BUILD_TIMESTAMP}" '+%s' 2>/dev/null || echo "${COMMIT_EPOCH}")"
+fi
+
+KMI_GEN="$(awk -F= '/^KMI_GENERATION[[:space:]]*=/{gsub(/[[:space:]]/,"",$2); print $2; exit}' \
+  "${COMMON_DIR}/build.config.common" "${COMMON_DIR}/build.config.constants" 2>/dev/null || true)"
 KMI_GEN="${KMI_GEN:-9}"
 
+STOCK_BUILD_NUMBER_RESOLVED="$(resolve_stock_build_number "${STOCK_BUILD_NUMBER}" "${OS_PATCH_LEVEL}" "${STOCK_BUILD_NUMBER_FALLBACK:-17230183}")"
+
 echo "[+] Synced Linux ${KERNEL_VERSION}.${SUBLEVEL} (${KERNEL_FAMILY}-${KMI_GEN}, commit ${KERNEL_SOURCE_COMMIT:0:12})"
+echo "[+] Stock build identity: user=${KBUILD_BUILD_USER} host=${KBUILD_BUILD_HOST} ver=#${KBUILD_BUILD_VERSION:-1} ts='${EFFECTIVE_TS}' ab=${STOCK_BUILD_NUMBER_RESOLVED:-<none>}"
+
 export_meta KERNEL_SUBLEVEL "${SUBLEVEL}"
 export_meta KERNEL_FULL_VERSION "${KERNEL_VERSION}.${SUBLEVEL}"
 export_meta KERNEL_KMI_GEN "${KMI_GEN}"
 export_meta KERNEL_SOURCE_COMMIT "${KERNEL_SOURCE_COMMIT}"
 export_meta OS_PATCH_LEVEL_RESOLVED "${OS_PATCH_LEVEL}"
-export_meta SOURCE_DATE_EPOCH "${COMMIT_EPOCH}"
-export_meta KBUILD_BUILD_TIMESTAMP "${COMMIT_TS}"
+export_meta SOURCE_DATE_EPOCH "${EFFECTIVE_EPOCH}"
+export_meta KBUILD_BUILD_TIMESTAMP "${EFFECTIVE_TS}"
 export_meta KBUILD_BUILD_USER "${KBUILD_BUILD_USER}"
 export_meta KBUILD_BUILD_HOST "${KBUILD_BUILD_HOST}"
+export_meta KBUILD_BUILD_VERSION "${KBUILD_BUILD_VERSION:-1}"
+export_meta STOCK_BUILD_NUMBER_RESOLVED "${STOCK_BUILD_NUMBER_RESOLVED}"
 
 # == Host GLIBC >= 2.38 build fix for android12-5.10 resolve_btfids ==
 GLIBC_VER="$(ldd --version 2>/dev/null | head -n1 | awk '{print $NF}')"

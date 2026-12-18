@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""Compatibility helpers for applying SUSFS v2.3.x cleanly on android12-5.10.
+"""Compatibility & stealth helpers for SUSFS v2.4.x / BBG / NoMount on android12-5.10.
 
 Subcommands (all idempotent and anchor-checked):
   guard-priority-helpers <fs/susfs.c>
       Marks susfs_switch_to_ksu_domain() and susfs_restore_creds() __maybe_unused
       so -Werror,-Wunused-function never fails builds when callers vary.
+
+  log-rl-fallback <fs/susfs.c> [--default-off]
+      Adds missing SUSFS_LOGI_RL/SUSFS_LOGE_RL stubs to the #else branch of
+      CONFIG_KSU_SUSFS_ENABLE_LOG and optionally initializes susfs_is_log_enabled
+      to DEFINE_STATIC_KEY_FALSE so boot dmesg stays clean (runtime toggle via
+      `ksu_susfs enable_log 1` continues to work normally).
 
   idmap-compat <kernel_common_dir>
       Rewrites i_uid_into_mnt(i_user_ns(...), ...) to i_uid_into_mnt(&init_user_ns, ...)
@@ -19,12 +25,24 @@ Subcommands (all idempotent and anchor-checked):
       Re-inserts missing `#include <trace/hooks/*.h>` context lines expected by
       hunk #1 of the SUSFS patch and creates empty stub headers if absent.
 
+  statx-compat <patch_file> <kernel_common_dir>
+      Adapts SUSFS fs/stat.c vfs_statx() hunk when kernel >= 5.10.276 backports
+      `if (error) goto out_path;` between vfs_getattr() and stat->mnt_id.
+
   fanotify-arity <kernel_common_dir>
       Widens fanotify_fdinfo() to 3 arguments whenever SUSFS widened show_fdinfo().
 
   vma-pad-fallback <kernel_common_dir>
       Defines a no-padding VMA_PAD_START(vma) fallback in fs/proc/task_mmu.c on
       older 5.10 sublevels that predate Google's page-size migration macros.
+
+  hide-bbg-lsm <security/security.c>
+      Omits "baseband_guard" from lsm_names (/sys/kernel/security/lsm) inside
+      lsm_append() while leaving all Baseband Guard LSM hooks 100% active.
+
+  hide-extra-symbols <scripts/kallsyms.c>
+      Adds prefix filtering in is_ignored_symbol() so ksu_/susfs_/nomount/nm_/
+      bbg_/baseband_guard symbols never leak into /proc/kallsyms.
 """
 
 import pathlib
@@ -62,6 +80,56 @@ def cmd_guard_priority_helpers(susfs_c: pathlib.Path) -> None:
         print(f"[+] susfs.c: marked {changed} credential helper(s) __maybe_unused")
     else:
         print("[=] susfs.c: credential helpers already compatible")
+
+
+def cmd_log_rl_fallback(susfs_c: pathlib.Path, default_off: bool) -> None:
+    if not susfs_c.exists():
+        die(f"{susfs_c}: not found")
+    src = susfs_c.read_text(encoding="utf-8")
+    changed = False
+
+    else_block_old = (
+        "#else\n"
+        "#define SUSFS_LOGI(fmt, ...) \n"
+        "#define SUSFS_LOGE(fmt, ...) \n"
+        "#endif"
+    )
+    else_block_old_notrail = (
+        "#else\n"
+        "#define SUSFS_LOGI(fmt, ...)\n"
+        "#define SUSFS_LOGE(fmt, ...)\n"
+        "#endif"
+    )
+    else_block_new = (
+        "#else\n"
+        "#define SUSFS_LOGI(fmt, ...)\n"
+        "#define SUSFS_LOGE(fmt, ...)\n"
+        "#define SUSFS_LOGI_RL(fmt, ...)\n"
+        "#define SUSFS_LOGE_RL(fmt, ...)\n"
+        "#endif"
+    )
+    if else_block_new not in src:
+        if else_block_old in src:
+            src = src.replace(else_block_old, else_block_new, 1)
+            changed = True
+            print("[+] susfs.c: added SUSFS_LOGI_RL/SUSFS_LOGE_RL #else stubs")
+        elif else_block_old_notrail in src:
+            src = src.replace(else_block_old_notrail, else_block_new, 1)
+            changed = True
+            print("[+] susfs.c: added SUSFS_LOGI_RL/SUSFS_LOGE_RL #else stubs")
+
+    if default_off:
+        key_true = "DEFINE_STATIC_KEY_TRUE(susfs_is_log_enabled);"
+        key_false = "DEFINE_STATIC_KEY_FALSE(susfs_is_log_enabled);"
+        if key_true in src:
+            src = src.replace(key_true, key_false, 1)
+            changed = True
+            print("[+] susfs.c: initialized susfs_is_log_enabled to FALSE (clean boot dmesg)")
+        elif key_false in src:
+            print("[=] susfs.c: susfs_is_log_enabled already FALSE")
+
+    if changed:
+        susfs_c.write_text(src, encoding="utf-8")
 
 
 def cmd_idmap_compat(tree: pathlib.Path) -> None:
@@ -339,7 +407,6 @@ def cmd_statx_compat(patch_path: pathlib.Path, tree: pathlib.Path) -> None:
         print("[=] fs/stat.c patch hunk shape changed upstream; skipping statx-compat")
         return
 
-    # Locate the enclosing @@ -a,b +c,d @@ header for that exact hunk and bump counts by +2
     idx = patch_src.index(old_ctx)
     hdr_matches = list(re.finditer(r"^@@ -(\d+),(\d+) \+(\d+),(\d+) @@(.*)$", patch_src[:idx], re.M))
     if not hdr_matches:
@@ -359,12 +426,91 @@ def cmd_statx_compat(patch_path: pathlib.Path, tree: pathlib.Path) -> None:
     print("[+] adapted fs/stat.c SUSFS hunk for Linux 5.10.276+ vfs_statx() error check")
 
 
+def cmd_hide_bbg_lsm(security_c: pathlib.Path) -> None:
+    if not security_c.exists():
+        die(f"{security_c}: not found")
+    src = security_c.read_text(encoding="utf-8")
+    marker = "/* nx709j: hide baseband_guard from /sys/kernel/security/lsm */"
+    if marker in src:
+        print("[=] security/security.c: baseband_guard already hidden from lsm_names")
+        return
+
+    anchor = (
+        "static int lsm_append(const char *new, char **result)\n"
+        "{\n"
+        "\tchar *cp;\n"
+    )
+    replacement = (
+        "static int lsm_append(const char *new, char **result)\n"
+        "{\n"
+        "\tchar *cp;\n"
+        f"\n\t{marker}\n"
+        "#ifdef CONFIG_BBG\n"
+        "\tif (new && strcmp(new, \"baseband_guard\") == 0)\n"
+        "\t\treturn 0;\n"
+        "#endif\n"
+    )
+    if anchor not in src:
+        die(f"{security_c}: could not locate lsm_append() anchor")
+    security_c.write_text(src.replace(anchor, replacement, 1), encoding="utf-8")
+    print("[+] security/security.c: hid 'baseband_guard' from /sys/kernel/security/lsm (hooks remain active)")
+
+
+def cmd_hide_extra_symbols(kallsyms_c: pathlib.Path) -> None:
+    if not kallsyms_c.exists():
+        die(f"{kallsyms_c}: not found")
+    src = kallsyms_c.read_text(encoding="utf-8")
+    marker = "/* nx709j: hide ksu/susfs/nomount/bbg prefixes from /proc/kallsyms */"
+    if marker in src:
+        print("[=] scripts/kallsyms.c: extra symbol prefix filter already installed")
+        return
+
+    anchor = (
+        "\tfor (p = ignored_symbols; *p; p++)\n"
+        "\t\tif (!strcmp(name, *p))\n"
+        "\t\t\treturn true;\n"
+    )
+    if anchor not in src:
+        die(f"{kallsyms_c}: could not locate ignored_symbols loop in is_ignored_symbol()")
+
+    injection = (
+        f"\t{marker}\n"
+        "\t{\n"
+        "\t\tstatic const char * const nx709j_hidden_prefixes[] = {\n"
+        "\t\t\t\"ksu_\",\n"
+        "\t\t\t\"susfs_\",\n"
+        "\t\t\t\"nomount\",\n"
+        "\t\t\t\"nm_\",\n"
+        "\t\t\t\"bbg_\",\n"
+        "\t\t\t\"baseband_guard\",\n"
+        "\t\t\t\"bb_file_permission\",\n"
+        "\t\t\t\"bb_inode_setattr\",\n"
+        "\t\t\t\"bb_file_ioctl\",\n"
+        "\t\t\t\"bb_bprm_set_creds\",\n"
+        "\t\t\t\"bb_cred_transfer\",\n"
+        "\t\t\t\"bb_cred_prepare\",\n"
+        "\t\t\t\"is_allowed_partition_dev_resolve\",\n"
+        "\t\t\tNULL\n"
+        "\t\t};\n"
+        "\t\tfor (p = nx709j_hidden_prefixes; *p; p++)\n"
+        "\t\t\tif (!strncmp(name, *p, strlen(*p)))\n"
+        "\t\t\t\treturn true;\n"
+        "\t}\n\n"
+        + anchor
+    )
+    kallsyms_c.write_text(src.replace(anchor, injection, 1), encoding="utf-8")
+    print("[+] scripts/kallsyms.c: installed ksu_/susfs_/nomount/nm_/bbg_/baseband_guard kallsyms filter")
+
+
 def main() -> int:
     if len(sys.argv) < 3:
         die("missing subcommand; see module docstring")
     cmd = sys.argv[1]
     if cmd == "guard-priority-helpers":
         cmd_guard_priority_helpers(pathlib.Path(sys.argv[2]))
+    elif cmd == "log-rl-fallback":
+        default_off = "--default-off" in sys.argv[3:]
+        cmd_log_rl_fallback(pathlib.Path(sys.argv[2]), default_off)
     elif cmd == "idmap-compat":
         cmd_idmap_compat(pathlib.Path(sys.argv[2]))
     elif cmd == "fake-sublevel":
@@ -383,6 +529,10 @@ def main() -> int:
         cmd_fanotify_arity(pathlib.Path(sys.argv[2]))
     elif cmd == "vma-pad-fallback":
         cmd_vma_pad_fallback(pathlib.Path(sys.argv[2]))
+    elif cmd == "hide-bbg-lsm":
+        cmd_hide_bbg_lsm(pathlib.Path(sys.argv[2]))
+    elif cmd == "hide-extra-symbols":
+        cmd_hide_extra_symbols(pathlib.Path(sys.argv[2]))
     else:
         die(f"unknown subcommand: {cmd}")
     return 0

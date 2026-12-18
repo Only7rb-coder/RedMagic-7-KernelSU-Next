@@ -1,4 +1,4 @@
-name: Build RedMagic 7 (NX709J) Kernel
+name: Build RedMagic 7 (NX709J / NX679J) Kernel
 
 permissions:
   contents: write
@@ -12,8 +12,23 @@ on:
         required: false
         type: string
         default: ""
+      stock_uname_release:
+        description: "Optional exact stock uname -r override (e.g. 5.10.269-android12-9-00001-g4df93cf4113d-ab17230183; empty = auto stock)"
+        required: false
+        type: string
+        default: ""
+      stock_build_number:
+        description: "Optional Google Android Build ID digits for -abXXXXXXX (empty = config.env default 'auto')"
+        required: false
+        type: string
+        default: ""
+      stock_build_timestamp:
+        description: "Optional exact stock uname -v UTC timestamp (empty = genuine upstream AOSP commit timestamp)"
+        required: false
+        type: string
+        default: ""
       localversion_brand:
-        description: "Optional localversion suffix (leave empty for clean stock GKI uname -r)"
+        description: "Optional custom localversion suffix (LEAVE EMPTY for 100% stock GKI uname -r)"
         required: false
         type: string
         default: ""
@@ -38,7 +53,7 @@ on:
         type: boolean
         default: true
       stock_boot_img_url:
-        description: "Optional direct URL to stock NX709J boot.img to also output a repacked boot.img"
+        description: "Optional direct URL to stock NX709J/NX679J boot.img to also output a repacked boot.img"
         required: false
         type: string
         default: ""
@@ -58,13 +73,16 @@ concurrency:
 
 jobs:
   build-nx709j:
-    name: "RedMagic 7 (NX709J) android12-5.10 KSUN + SUSFS + NoMount"
+    name: "RedMagic 7 (NX709J/NX679J) android12-5.10 KSUN + SUSFS + NoMount"
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && vars.ENABLE_SCHEDULED_BUILDS == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
       OUT_DIR: /home/runner/out
       INPUT_OS_PATCH_LEVEL: ${{ inputs.os_patch_level }}
+      INPUT_STOCK_UNAME_RELEASE: ${{ inputs.stock_uname_release }}
+      INPUT_STOCK_BUILD_NUMBER: ${{ inputs.stock_build_number }}
+      INPUT_STOCK_BUILD_TIMESTAMP: ${{ inputs.stock_build_timestamp }}
       INPUT_LOCALVERSION_BRAND: ${{ inputs.localversion_brand }}
       INPUT_ENABLE_SUSFS: ${{ github.event_name == 'schedule' && 'true' || inputs.enable_susfs }}
       INPUT_ENABLE_NOMOUNT: ${{ github.event_name == 'schedule' && 'true' || inputs.enable_nomount }}
@@ -114,7 +132,7 @@ jobs:
           chmod +x scripts/*.sh scripts/*.py
           ./scripts/setup_sources.sh
 
-      - name: Integrate KernelSU-Next, SUSFS v2.4.x, NoMount & Hardening
+      - name: Integrate KernelSU-Next, SUSFS v2.4.x, NoMount & Stock Identity
         shell: bash
         run: |
           ./scripts/apply_patches.sh
@@ -129,10 +147,24 @@ jobs:
 
           cp -f "${{ github.workspace }}/configs/legacy-fragment.config" legacy-fragment.config
           export BUILD_CONFIG_FRAGMENTS="legacy-fragment.config"
-          export SOURCE_DATE_EPOCH
-          export KBUILD_BUILD_TIMESTAMP
-          export KBUILD_BUILD_USER
-          export KBUILD_BUILD_HOST
+
+          # Forward locked stock identity to legacy-fragment.config (POST_DEFCONFIG_CMDS)
+          # so it overrides build/_setup_env.sh unconditionally before main kbuild make.
+          export NX709J_SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}"
+          export NX709J_KBUILD_BUILD_TIMESTAMP="${KBUILD_BUILD_TIMESTAMP}"
+          export NX709J_KBUILD_BUILD_USER="${KBUILD_BUILD_USER}"
+          export NX709J_KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST}"
+          export NX709J_KBUILD_BUILD_VERSION="${KBUILD_BUILD_VERSION:-1}"
+          export NX709J_BUILD_NUMBER="${RESOLVED_BUILD_NUMBER:-}"
+          export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}"
+          export KBUILD_BUILD_TIMESTAMP="${KBUILD_BUILD_TIMESTAMP}"
+          export KBUILD_BUILD_USER="${KBUILD_BUILD_USER}"
+          export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST}"
+          export KBUILD_BUILD_VERSION="${KBUILD_BUILD_VERSION:-1}"
+          export LOCALVERSION=""
+          if [ -n "${RESOLVED_BUILD_NUMBER:-}" ]; then
+            export BUILD_NUMBER="${RESOLVED_BUILD_NUMBER}"
+          fi
 
           BUILD_GKI_ARTIFACTS="" \
           BUILD_GKI_CERTIFICATION_TOOLS=0 \
@@ -145,10 +177,13 @@ jobs:
           BUILD_CONFIG="${BUILD_CONFIG}" \
           build/build.sh -j"$(nproc)"
 
-      - name: Verify Mandatory Kconfig Symbols & Image Probes
+      - name: Verify Kconfig Symbols, Stock Identity & Anti-Fingerprint Binary Gate
         shell: bash
         run: |
           set -euo pipefail
+          source config.env
+          source build-meta.env
+
           CFG="${OUT_DIR}/common/.config"
           IMG="${OUT_DIR}/dist/Image"
           [ -s "${CFG}" ] || { echo "ERROR: final .config missing at ${CFG}" >&2; exit 1; }
@@ -164,6 +199,8 @@ jobs:
             echo "[+] Verified $1"
           }
 
+          require_cfg 'CONFIG_LOCALVERSION=""'
+          require_cfg "CONFIG_LOCALVERSION_AUTO=y"
           require_cfg "CONFIG_KSU=y"
           require_cfg "CONFIG_LTO_CLANG_THIN=y"
 
@@ -180,9 +217,8 @@ jobs:
               CONFIG_KSU_SUSFS_SUS_MAP=y; do
               require_cfg "${sym}"
             done
-            SUSFS_STRINGS="$(grep -ac susfs "${IMG}" || true)"
-            echo "[+] SUSFS strings in Image: ${SUSFS_STRINGS}"
-            [ "${SUSFS_STRINGS:-0}" -gt 0 ] || { echo "ERROR: SUSFS objects missing from linked Image" >&2; exit 1; }
+          else
+            require_cfg "# CONFIG_KSU_SUSFS is not set"
           fi
 
           if [ "${INPUT_ENABLE_NOMOUNT}" = "true" ]; then
@@ -198,6 +234,98 @@ jobs:
             require_cfg "CONFIG_DEFAULT_BBR=y"
             require_cfg "CONFIG_WIREGUARD=y"
           fi
+
+          # Binary Stock Identity + Embedded /proc/config.gz + Kallsyms Audit
+          python3 - "${IMG}" "${OUT_DIR}/common" \
+            "${EXPECTED_UTS_RELEASE}" "${EXPECTED_UTS_VERSION}" \
+            "${KBUILD_BUILD_USER}" "${KBUILD_BUILD_HOST}" \
+            "${KERNEL_FULL_VERSION}" "${ENABLE_SPOOF_CONFIG_GZ}" \
+            "${ENABLE_SILENT_FINGERPRINTS:-true}" "${INPUT_LOCALVERSION_BRAND:-}" <<'PY'
+          import gzip, pathlib, re, sys
+
+          img_path = pathlib.Path(sys.argv[1])
+          out_common = pathlib.Path(sys.argv[2])
+          exp_rel = sys.argv[3]
+          exp_ver = sys.argv[4]
+          exp_user = sys.argv[5]
+          exp_host = sys.argv[6]
+          kver = sys.argv[7]
+          spoof_cfg = sys.argv[8] == "true"
+          silent_fp = sys.argv[9] == "true"
+          brand = sys.argv[10]
+
+          data = img_path.read_bytes()
+
+          # 1. Verify exact Linux banner (uname -r, user@host, uname -v)
+          m = re.search(rb"Linux version ([^\x00\n]{10,512})", data)
+          if not m:
+              sys.exit("ERROR: Could not locate Linux version banner in built Image")
+          banner = m.group(0).decode("utf-8", errors="replace").strip()
+          print(f"[+] Built Image banner:\n    {banner}")
+
+          parts = banner.split()
+          actual_rel = parts[2]
+          if actual_rel != exp_rel:
+              sys.exit(f"ERROR: UTS_RELEASE mismatch: got '{actual_rel}', expected '{exp_rel}'")
+          if not brand:
+              for bad in ("-dirty", "+", "KSUN", "SUSFS", "NoMount", "Wild", "NX709J"):
+                  if bad.lower() in actual_rel.lower():
+                      sys.exit(f"ERROR: Forbidden token '{bad}' in stock uname -r: '{actual_rel}'")
+          exp_id = f"({exp_user}@{exp_host})"
+          if exp_id not in banner:
+              sys.exit(f"ERROR: Expected '{exp_id}' in banner, got: {banner}")
+          if exp_ver not in banner:
+              sys.exit(f"ERROR: Expected UTS_VERSION '{exp_ver}' in banner, got: {banner}")
+          print(f"[+] Verified stock uname -r = {actual_rel}")
+          print(f"[+] Verified stock uname -v = {exp_ver}")
+
+          # 2. Verify embedded /proc/config.gz (IKCFG_ST .. IKCFG_ED)
+          start = data.find(b"IKCFG_ST")
+          end = data.find(b"IKCFG_ED", start) if start != -1 else -1
+          if start == -1 or end == -1:
+              sys.exit("ERROR: Embedded IKCFG (/proc/config.gz) missing from built Image")
+          cfg_txt = gzip.decompress(data[start + 8:end]).decode("utf-8", errors="replace")
+
+          if spoof_cfg:
+              expected_hdr = f"# Linux/arm64 {kver} Kernel Configuration"
+              if expected_hdr not in cfg_txt[:512]:
+                  first = "\n".join(cfg_txt.splitlines()[:5])
+                  sys.exit(f"ERROR: /proc/config.gz header mismatch (expected '{expected_hdr}'):\n{first}")
+
+              # Verify compiler version in /proc/config.gz matches Image banner
+              cm = re.search(r"clang version (\d+)\.(\d+)\.(\d+)", banner)
+              if cm:
+                  exp_clang = int(cm.group(1)) * 10000 + int(cm.group(2)) * 100 + int(cm.group(3))
+                  if f"CONFIG_CLANG_VERSION={exp_clang}" not in cfg_txt:
+                      sys.exit(f"ERROR: /proc/config.gz CONFIG_CLANG_VERSION does not match Image clang ({exp_clang})")
+
+              forbidden_cfg = [
+                  "CONFIG_KSU",
+                  "CONFIG_KSU_SUSFS",
+                  "CONFIG_NOMOUNT",
+                  "CONFIG_BBG",
+                  "baseband_guard",
+                  "CONFIG_LTO_CLANG_THIN=y",
+                  "CONFIG_DEFAULT_BBR=y",
+              ]
+              leaks = [tok for tok in forbidden_cfg if tok in cfg_txt]
+              if leaks:
+                  sys.exit(f"ERROR: /proc/config.gz leaked custom tokens: {leaks}")
+              print(f"[+] Verified /proc/config.gz is 100% pure stock Linux {kver} GKI config (0 custom leaks)")
+
+          # 3. Verify kallsyms table hides ksu_/susfs_/nomount/nm_/bbg_/baseband_guard
+          if silent_fp:
+              ks_s = out_common / ".tmp_vmlinux.kallsyms2.S"
+              if ks_s.exists():
+                  ks_txt = ks_s.read_text(encoding="utf-8", errors="replace")
+                  bad_syms = re.findall(
+                      r'\.asciz\s+"[A-Za-z]((?:ksu_|susfs_|nomount|nm_|bbg_|baseband_guard)[^"]*)"',
+                      ks_txt,
+                  )
+                  if bad_syms:
+                      sys.exit(f"ERROR: /proc/kallsyms leaked {len(bad_syms)} custom symbol(s): {bad_syms[:10]}")
+                  print("[+] Verified /proc/kallsyms contains 0 ksu_/susfs_/nomount/nm_/bbg_/baseband_guard symbols")
+          PY
 
       - name: Enforce GKI 2.0 ABI / KMI CRC Gate
         shell: bash
